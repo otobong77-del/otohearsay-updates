@@ -1,7 +1,153 @@
 "use strict";
 // OtoHearSay: one page for phone, tablet (inside the Android app), web and desktop.
 // On Android the page talks to Kotlin through window.OtoNative; in a browser it uses the browser's own speech features.
-const APP_VERSION = "1.5.1";
+const APP_VERSION = "1.5.3";
+
+// ---------- SpeechPolish (pure; also tested in Node by tools/speech-polish-test.js) ----------
+const SpeechPolish = (() => {
+  const MIN_RATE = 0.75;
+  const MAX_RATE = 3.0;
+  const RATE_STEP = 0.05;
+  const QUICK_PRESETS = [1.0, 1.5, 2.2, 2.5, 2.8];
+
+  function clampRate(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 1.0;
+    const clamped = Math.min(MAX_RATE, Math.max(MIN_RATE, n));
+    return Math.round(clamped * 20) / 20;
+  }
+
+  function stepRate(current, deltaSteps) {
+    return clampRate(clampRate(current) + deltaSteps * RATE_STEP);
+  }
+
+  function formatRate(rate) {
+    return clampRate(rate).toFixed(2) + "×";
+  }
+
+  function effectivePitch(rate, crispVoice) {
+    if (!crispVoice) return 1.0;
+    const r = clampRate(rate);
+    if (r <= 1.5) return 1.0;
+    const t = Math.min(1, Math.max(0, (r - 1.5) / (MAX_RATE - 1.5)));
+    const compensated = Math.min(1.0, Math.max(0.88, 1.0 - t * 0.10));
+    return Math.round(compensated * 1000) / 1000;
+  }
+
+  function smoothProsody(text) {
+    if (!text || !text.trim()) return text;
+    let out = String(text);
+    const hadTrailingComma = /,\s*$/.test(out);
+    out = out.replace(/[-=_*~#]{3,}/g, ", ");
+    out = out.replace(/(?:\.\s+){2,}\.|\.{3,}|\u2026+/g, "\u2026");
+    out = out.replace(/([!?])\1+/g, "$1");
+    out = out.replace(/[!?]{3,}/g, m => m.slice(0, 2));
+    out = out.replace(/(\S)[\u2014\u2013](\S)/g, "$1, $2");
+    out = out.replace(/\s+([,.;:!?])/g, "$1");
+    out = out.replace(/[ \t]{2,}/g, " ");
+    out = out.replace(/^\s*,\s*/, "");
+    if (!hadTrailingComma) out = out.replace(/\s*,\s*$/, "");
+    out = out.replace(/\s*,\s*,\s*/g, ", ");
+    return out.trim();
+  }
+
+  function computePauseMs(sentenceText, basePauseMs, rate, isParagraphBreak = false) {
+    if (!basePauseMs || basePauseMs <= 0) return 0;
+    const r = clampRate(rate);
+    const speedFactor = r <= 1.0
+      ? Math.min(1.12, Math.max(1.0, 1 / Math.pow(r, 0.25)))
+      : Math.min(1.0, Math.max(0.42, 1 / Math.pow(r, 0.72)));
+    const raw = String(sentenceText || "");
+    const trimmed = raw.trimEnd();
+    let punctFactor = 1.0;
+    if (isParagraphBreak || /\n\s*\n/.test(raw)) punctFactor = 1.55;
+    else if (trimmed.endsWith("\u2026") || trimmed.endsWith("...")) punctFactor = 1.15;
+    else if (trimmed.endsWith("?") || trimmed.endsWith("!")) punctFactor = 1.10;
+    else if (trimmed.endsWith(",") || trimmed.endsWith(";") || trimmed.endsWith(":")) punctFactor = 0.75;
+    return Math.min(1400, Math.max(60, Math.round(basePauseMs * speedFactor * punctFactor)));
+  }
+
+  function createScrollState() {
+    return { manualPaused: false, recenterVisible: false, programmaticUntilMs: 0, lastAutoScrollTop: 0 };
+  }
+
+  function markAutoScroll(state, nowMs, scrollTop, guardMs = 500) {
+    return { ...(state || createScrollState()), programmaticUntilMs: nowMs + guardMs, lastAutoScrollTop: scrollTop };
+  }
+
+  function handleScrollEvent(state, readingActive, nowMs, scrollTop, activeSentenceVisible, driftThresholdPx = 28) {
+    if (!readingActive) return createScrollState();
+    const cur = state || createScrollState();
+    if (nowMs < cur.programmaticUntilMs) return cur;
+    const movedAway = !activeSentenceVisible || Math.abs(scrollTop - cur.lastAutoScrollTop) >= driftThresholdPx;
+    if (movedAway) return { ...cur, manualPaused: true, recenterVisible: true };
+    return cur;
+  }
+
+  function recenterScroll(nowMs, targetScrollTop, guardMs = 500) {
+    return { manualPaused: false, recenterVisible: false, programmaticUntilMs: nowMs + guardMs, lastAutoScrollTop: targetScrollTop };
+  }
+
+  function evaluateVoiceReadiness({ ttsInitialized, hasOfflineVoice, isDownloadingOrMissingData, hasNetworkFallbackVoice, voiceName = "" }) {
+    if (!ttsInitialized) {
+      return { status: "downloading", tone: "amber", label: "Voice loading\u2026", detail: "Initializing on-device speech engine", offline: false, voiceName };
+    }
+    if (isDownloadingOrMissingData && !hasOfflineVoice) {
+      return { status: "downloading", tone: "amber", label: "Voice downloading", detail: "Offline voice data is installing; playback may use fallback until finished", offline: false, voiceName };
+    }
+    if (hasOfflineVoice) {
+      return { status: "ready", tone: "green", label: "Offline voice ready", detail: voiceName ? "On-device voice: " + voiceName : "Selected voice runs offline on this device", offline: true, voiceName };
+    }
+    if (hasNetworkFallbackVoice) {
+      return { status: "fallback", tone: "amber", label: "System fallback", detail: voiceName ? "Online/system fallback voice: " + voiceName : "Using online/system fallback voice", offline: false, voiceName };
+    }
+    return { status: "unavailable", tone: "amber", label: "Voice unavailable", detail: "No speech voice found for this language", offline: false, voiceName: "" };
+  }
+
+  function pickBestWebVoice(voices, lang) {
+    const list = Array.isArray(voices) ? voices : [];
+    if (!list.length) return null;
+    const want = String(lang || "en-US").toLowerCase();
+    const base = want.split("-")[0];
+    const exact = list.filter(v => (v.lang || "").toLowerCase() === want);
+    const sameLang = list.filter(v => (v.lang || "").toLowerCase().startsWith(base));
+    const pool = exact.length ? exact : (sameLang.length ? sameLang : list);
+    return pool.find(v => v.localService && v.default)
+      || pool.find(v => v.localService)
+      || pool.find(v => v.default)
+      || pool[0];
+  }
+
+  function evaluateWebVoices(voices, lang, supported, voicesLoaded) {
+    if (!supported) {
+      return evaluateVoiceReadiness({ ttsInitialized: true, hasOfflineVoice: false, isDownloadingOrMissingData: false, hasNetworkFallbackVoice: false });
+    }
+    const list = Array.isArray(voices) ? voices : [];
+    if (!list.length && !voicesLoaded) {
+      return evaluateVoiceReadiness({ ttsInitialized: false, hasOfflineVoice: false, isDownloadingOrMissingData: true, hasNetworkFallbackVoice: false });
+    }
+    const picked = pickBestWebVoice(list, lang);
+    if (!picked) {
+      return evaluateVoiceReadiness({ ttsInitialized: true, hasOfflineVoice: false, isDownloadingOrMissingData: false, hasNetworkFallbackVoice: false });
+    }
+    return evaluateVoiceReadiness({
+      ttsInitialized: true,
+      hasOfflineVoice: !!picked.localService,
+      isDownloadingOrMissingData: false,
+      hasNetworkFallbackVoice: !picked.localService,
+      voiceName: picked.name || "",
+    });
+  }
+
+  return {
+    MIN_RATE, MAX_RATE, RATE_STEP, QUICK_PRESETS,
+    clampRate, stepRate, formatRate, effectivePitch,
+    smoothProsody, computePauseMs,
+    createScrollState, markAutoScroll, handleScrollEvent, recenterScroll,
+    evaluateVoiceReadiness, pickBestWebVoice, evaluateWebVoices,
+  };
+})();
+// ---------- end SpeechPolish ----------
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -18,7 +164,7 @@ const store = {
 };
 // this device's own name for itself in synced data (the listening diary counts each device's minutes separately)
 const deviceId = store.get("deviceId", "") || (() => { const id = "d" + Math.random().toString(36).slice(2, 10); store.set("deviceId", id); return id; })();
-const DEFAULT_SETTINGS = { capSize: 30, lineGap: 1.3, theme: "dark", rate: 1, lang: navigator.language || "en-US", name: "", keywords: [],
+const DEFAULT_SETTINGS = { capSize: 30, lineGap: 1.3, theme: "dark", rate: 1, crispVoice: true, smartProsody: true, lang: navigator.language || "en-US", name: "", keywords: [],
   keepDays: 0, pauseMs: 400, pron: [], screenOn: true, words: "", unsure: "normal", engine: "private",
   speedUp: false, skip: { brackets: false, links: true, notes: true }, keepSound: false, notifyCaptions: true, voiceFix: false, boost: null, places: {}, alerts: null, alertClose: true };
 const UNSURE = { off: 0, normal: 0.3, more: 0.4 };
@@ -29,6 +175,7 @@ const DEFAULT_PHRASES = [
   { name: "Feelings", items: ["I'm fine.", "I need a break.", "I don't understand.", "That's great!"] },
 ];
 let settings = { ...DEFAULT_SETTINGS, ...store.get("settings", {}) };
+settings.rate = SpeechPolish.clampRate(settings.rate);
 let phrases = store.get("phrases", DEFAULT_PHRASES);
 let info = store.get("info", { name: "", note: "I'm deaf. Please face me and speak slowly, or type on my phone.", contact: "" });
 // newest first: { id, started, title?, fav?, note?, names: { [speakerNumber]: name }, lines: [{ who: "them"|"me"|"marker", text, t, spk? }] }
@@ -48,6 +195,7 @@ function applySettings() {
   root.style.setProperty("--cap-size", settings.capSize + "px");
   root.style.setProperty("--cap-gap", settings.lineGap);
   if (native && native.setNotifyCaptions) try { native.setNotifyCaptions(settings.notifyCaptions !== false); } catch { }
+  if (native && native.setCrispVoice) try { native.setCrispVoice(settings.crispVoice !== false); } catch { }
   if (native && native.setEngine) try { native.setEngine(settings.engine || "private"); } catch { }
   if (native && native.setScreenOn) try { native.setScreenOn(settings.screenOn !== false); } catch { }
   if (native && native.setWordList) try { native.setWordList(engineWords()); native.setUnsureLevel(UNSURE[settings.unsure] ?? 0.3); } catch { }
@@ -126,6 +274,7 @@ function sayable(text) {
     if (!r.from || !r.to) continue;
     out = out.replace(new RegExp("\\b" + r.from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "gi"), r.to);
   }
+  if (settings.smartProsody !== false) out = SpeechPolish.smoothProsody(out);
   return out;
 }
 const noWordMarks = new Set(); // speech ids whose text was changed by a pronunciation fix (word positions no longer match)
@@ -142,14 +291,52 @@ const native = window.OtoNative || null;
 // ---------- speaking ----------
 let speakSeq = 0;
 const Voice = {
+  voicesLoaded: false,
+  lastReadiness: null,
+  readiness() {
+    if (native && native.ttsReadiness) {
+      try {
+        const parsed = JSON.parse(native.ttsReadiness(settings.lang || "en-US"));
+        if (parsed && parsed.status) { this.lastReadiness = parsed; return parsed; }
+      } catch { }
+    }
+    const supported = "speechSynthesis" in window;
+    const list = supported ? (speechSynthesis.getVoices() || []) : [];
+    if (list.length) this.voicesLoaded = true;
+    const info = SpeechPolish.evaluateWebVoices(list, settings.lang, supported, this.voicesLoaded);
+    this.lastReadiness = info;
+    return info;
+  },
+  refreshBadges() {
+    const info = this.readiness();
+    for (const id of ["#ttsBadge", "#ttsBadgeSettings"]) {
+      const el = $(id);
+      if (!el) continue;
+      el.className = "voice-badge " + (info.tone === "green" ? "ready" : "warn");
+      el.title = info.detail || info.label;
+      el.innerHTML = `<span class="dot" aria-hidden="true"></span><span>${esc(info.label)}</span>`;
+    }
+  },
   speak(text, id = "s" + (++speakSeq)) {
     if (!text.trim()) return id;
-    const spoken = sayable(text);
-    if (spoken !== text) { noWordMarks.add(id); text = spoken; }
-    if (native) { native.speak(text, settings.rate, id); return id; }
+    const core = text.trimEnd();
+    const spoken = sayable(core);
+    if (spoken !== core) { noWordMarks.add(id); text = spoken; }
+    else { text = core; }
+    const rate = SpeechPolish.clampRate(settings.rate);
+    const crisp = settings.crispVoice !== false;
+    if (native) {
+      if (native.speakWithOptions) native.speakWithOptions(text, rate, id, crisp);
+      else native.speak(text, rate, id);
+      return id;
+    }
     if (!("speechSynthesis" in window)) { toast("This browser cannot speak text."); OtoEvents.emit("speakDone", id); return id; }
     const u = new SpeechSynthesisUtterance(text);
-    u.rate = settings.rate; u.lang = settings.lang;
+    u.rate = rate;
+    u.pitch = SpeechPolish.effectivePitch(rate, crisp);
+    u.lang = settings.lang;
+    const picked = SpeechPolish.pickBestWebVoice(speechSynthesis.getVoices() || [], settings.lang);
+    if (picked) u.voice = picked;
     u.onboundary = e => {
       if (e.name && e.name !== "word") return;
       const len = e.charLength || (text.slice(e.charIndex).match(/^\S+/) || [""])[0].length;
@@ -167,6 +354,16 @@ const Voice = {
   speaking: null, holdUntil: 0,
   holding() { return !!this.speaking || Date.now() < this.holdUntil; },
 };
+if (!native && "speechSynthesis" in window) {
+  try {
+    speechSynthesis.addEventListener("voiceschanged", () => { Voice.voicesLoaded = true; Voice.refreshBadges(); });
+    setTimeout(() => { if (!Voice.voicesLoaded) { Voice.voicesLoaded = true; Voice.refreshBadges(); } }, 1200);
+  } catch { }
+}
+OtoEvents.on("ttsReadiness", info => {
+  if (info && typeof info === "object") Voice.lastReadiness = info;
+  Voice.refreshBadges();
+});
 
 // ---------- listening: a private on-device engine (sherpa-onnx) on Android and in browsers; the browser's own
 // recognizer only if the built-in engine cannot run here ----------
@@ -580,6 +777,11 @@ const TalkSound = {
 function wirePlayer(s, caps) {
   const bar = $("#player"); if (!bar) return;
   const audio = new Audio(); let key = null, timer = 0;
+  const syncPitchPreserve = () => {
+    const keep = settings.crispVoice !== false;
+    audio.preservesPitch = keep; audio.webkitPreservesPitch = keep; audio.mozPreservesPitch = keep;
+  };
+  syncPitchPreserve();
   const lines = () => s.lines.map((l, i) => ({ l, i })).filter(x => x.l.a);
   const show = t => {
     caps.querySelectorAll(".line.playing").forEach(el => { el.classList.remove("playing"); const i = +el.dataset.i; el.replaceWith(lineEl(s.lines[i], s)); });
@@ -594,7 +796,7 @@ function wirePlayer(s, caps) {
   const playAt = async (l) => {
     const want = native ? "all" : l.ak;
     if (want !== key || !audio.src) { const src = await TalkSound.src(s, l.ak); if (!src) { toast("The sound of this talk was not kept."); return; } key = want; audio.src = src; }
-    audio.currentTime = l.a[0]; audio.play().catch(() => toast("Could not play the sound."));
+    audio.currentTime = l.a[0]; syncPitchPreserve(); audio.play().catch(() => toast("Could not play the sound."));
   };
   $("#playBtn").onclick = () => { if (!audio.paused) { audio.pause(); return; } const first = lines()[0]; if (first) (audio.src && audio.currentTime > 0 ? audio.play() : playAt(first.l)); };
   audio.onplay = () => { $("#playBtn").textContent = "⏸ Pause"; clearInterval(timer); timer = setInterval(() => { show(audio.currentTime); $("#playT").textContent = fmtSec(audio.currentTime); }, 200); };
@@ -811,6 +1013,7 @@ const TITLES = { talk: "Talk", phrases: "Phrases", read: "Read aloud", history: 
 const view = () => $("#view");
 
 function route() {
+  if (readScrollCleanup) { readScrollCleanup(); readScrollCleanup = null; }
   const [tab, sub] = (location.hash.slice(1) || "talk").split("/");
   const name = TITLES[tab] ? tab : "talk";
   if (!(tab === "more" && sub === "practice") && typeof Practice !== "undefined") Practice.stopNoise();
@@ -941,28 +1144,88 @@ function renderPhrases() {
 
 // Read aloud, one sentence at a time: tap any word to start there, skip or repeat a sentence, set a pause between
 // sentences and a sleep timer. The sentence being read is shaded and the word being read is highlighted.
-const reader = { text: "", sents: [], index: 0, from: 0, id: "", on: false, word: null, sleepAt: 0, sleepTimer: 0 };
+const reader = {
+  text: "", sents: [], index: 0, from: 0, id: "", on: false, word: null, sleepAt: 0, sleepTimer: 0,
+  scrollState: SpeechPolish.createScrollState(), lastScrolledSentence: -1,
+};
+let readScrollCleanup = null;
 function splitSentences(text) {
   const out = [];
   const re = /[^.!?\n]+(?:[.!?]+["')\]]*)?\s*|\n+/g;
   let m;
-  while ((m = re.exec(text))) { if (m[0].trim()) out.push({ start: m.index, end: m.index + m[0].length }); if (!m[0]) re.lastIndex++; }
+  while ((m = re.exec(text))) {
+    if (m[0].trim()) out.push({ start: m.index, end: m.index + m[0].length, paragraphBreak: /\n\s*\n/.test(m[0]) });
+    else if (out.length && /\n/.test(m[0])) out[out.length - 1].paragraphBreak = true;
+    if (!m[0]) re.lastIndex++;
+  }
   return out;
+}
+function syncReadRecenterButton() {
+  const btn = $("#readRecenter");
+  if (btn) btn.hidden = !(reader.on && reader.scrollState.recenterVisible);
+}
+function scrollToActiveSentence(force = false) {
+  const out = $("#readOut"), v = view();
+  if (!out || !v || !reader.on) return;
+  if (!force && reader.scrollState.manualPaused) return;
+  const activeEl = out.querySelector(".sent.active") || out.querySelector(".w, .s");
+  if (!activeEl) return;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  reader.scrollState = force
+    ? SpeechPolish.recenterScroll(Date.now(), v.scrollTop)
+    : SpeechPolish.markAutoScroll(reader.scrollState, Date.now(), v.scrollTop);
+  reader.lastScrolledSentence = reader.index;
+  syncReadRecenterButton();
+  activeEl.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+}
+function buildReadOutDom(out, t, sents) {
+  let html = "", pos = 0;
+  const emitWords = (seg, base) => {
+    const re = /\S+|\s+/g; let m, chunk = "";
+    while ((m = re.exec(seg))) {
+      const a = base + m.index, b = a + m[0].length;
+      if (/\S/.test(m[0])) chunk += `<span data-o="${a}" data-e="${b}">${esc(m[0])}</span>`;
+      else chunk += esc(m[0]);
+    }
+    return chunk;
+  };
+  sents.forEach((sen, si) => {
+    if (sen.start > pos) html += emitWords(t.slice(pos, sen.start), pos);
+    html += `<span class="sent" data-si="${si}">${emitWords(t.slice(sen.start, sen.end), sen.start)}</span>`;
+    pos = sen.end;
+  });
+  if (pos < t.length) html += emitWords(t.slice(pos), pos);
+  out.innerHTML = html;
+  out.dataset.rendered = t;
 }
 function drawReadOut() {
   const out = $("#readOut"); if (!out) return;
-  const t = reader.text, sen = reader.on ? reader.sents[reader.index] : null, w = reader.on ? reader.word : null;
-  let html = "", i = 0;
-  const re = /\S+|\s+/g; let m;
-  while ((m = re.exec(t))) {
-    const a = m.index, b = a + m[0].length, word = /\S/.test(m[0]);
-    if (!word) { html += esc(m[0]); continue; }
-    const inS = sen && a >= sen.start && b <= sen.end, inW = w && a < w.end && b > w.start;
-    html += `<span data-o="${a}" class="${inW ? "w" : inS ? "s" : ""}">${esc(m[0])}</span>`;
-    i++;
+  const t = reader.text;
+  if (!reader.sents.length && t.trim()) reader.sents = splitSentences(t);
+  if (out.dataset.rendered !== t) {
+    reader.sents = splitSentences(t);
+    buildReadOutDom(out, t, reader.sents);
   }
-  out.innerHTML = html;
-  out.querySelector(".w, .s")?.scrollIntoView({ block: "nearest" });
+  const sen = reader.on ? reader.sents[reader.index] : null;
+  const w = reader.on ? reader.word : null;
+  out.querySelectorAll(".sent.active").forEach(el => {
+    if (!reader.on || +el.dataset.si !== reader.index) el.classList.remove("active");
+  });
+  if (reader.on && sen) {
+    const activeSent = out.querySelector(`.sent[data-si="${reader.index}"]`);
+    if (activeSent) activeSent.classList.add("active");
+  }
+  out.querySelectorAll("span[data-o]").forEach(el => {
+    const a = +el.dataset.o, b = +el.dataset.e;
+    const inS = !!(sen && a >= sen.start && b <= sen.end);
+    const inW = !!(w && a < w.end && b > w.start);
+    el.classList.toggle("w", inW);
+    el.classList.toggle("s", !inW && inS);
+  });
+  if (reader.on && !reader.scrollState.manualPaused && reader.lastScrolledSentence !== reader.index) {
+    scrollToActiveSentence(false);
+  }
+  syncReadRecenterButton();
 }
 function speakCurrent() {
   if (!reader.on) return;
@@ -982,11 +1245,15 @@ function startReading(offset = 0) {
   reader.index = Math.max(0, reader.sents.findIndex(x => offset < x.end));
   reader.from = offset;
   reader.on = true;
+  reader.scrollState = SpeechPolish.createScrollState();
+  reader.lastScrolledSentence = -1;
   const b = $("#readBtn"); if (b) b.textContent = "Stop";
   speakCurrent();
 }
 function stopReading() {
   reader.on = false; reader.word = null;
+  reader.scrollState = SpeechPolish.createScrollState();
+  reader.lastScrolledSentence = -1;
   Voice.stop();
   clearTimeout(reader.sleepTimer); reader.sleepAt = 0;
   drawReadOut();
@@ -996,18 +1263,32 @@ function stopReading() {
 function jumpSentence(step) {
   if (!reader.on) { startReading(0); return; }
   reader.index = Math.min(Math.max(0, reader.index + step), reader.sents.length - 1);
+  reader.scrollState = SpeechPolish.createScrollState();
+  reader.lastScrolledSentence = -1;
   Voice.stop();
   speakCurrent();
 }
+function syncReadSpeedUI() {
+  const rate = SpeechPolish.clampRate(settings.rate);
+  const rr = $("#readRate"); if (rr) rr.value = rate.toFixed(2);
+  const rn = $("#rateNow"); if (rn) rn.textContent = SpeechPolish.formatRate(rate);
+  const rd = $("#rateDown"); if (rd) rd.disabled = rate <= SpeechPolish.MIN_RATE + 0.001;
+  const ru = $("#rateUp"); if (ru) ru.disabled = rate >= SpeechPolish.MAX_RATE - 0.001;
+  document.querySelectorAll(".speed").forEach(b => b.setAttribute("aria-pressed", String(Math.abs(+b.dataset.rate - rate) < 0.01)));
+}
 OtoEvents.on("speakDone", id => {
   if (!reader.on || id !== reader.id) return;
+  const finished = reader.sents[reader.index];
+  const finishedText = finished ? reader.text.slice(finished.start, finished.end) : "";
   reader.index++;
-  if (settings.speedUp && reader.index % 4 === 0 && settings.rate < 2) {
-    settings.rate = Math.min(2, Math.round((settings.rate + 0.1) * 10) / 10); saveSettings();
-    const r = $("#rateNow"); if (r) r.textContent = settings.rate.toFixed(1) + "×";
-    const rr = $("#readRate"); if (rr) rr.value = settings.rate;
+  if (settings.speedUp && reader.index % 4 === 0 && settings.rate < 2.5) {
+    settings.rate = Math.min(2.5, SpeechPolish.stepRate(settings.rate, 1)); saveSettings();
+    syncReadSpeedUI();
   }
-  setTimeout(() => { if (reader.on && id === reader.id) speakCurrent(); }, settings.pauseMs);
+  const delayMs = settings.smartProsody !== false
+    ? SpeechPolish.computePauseMs(finishedText, settings.pauseMs, settings.rate, !!(finished && finished.paragraphBreak))
+    : settings.pauseMs;
+  setTimeout(() => { if (reader.on && id === reader.id) speakCurrent(); }, delayMs);
 });
 OtoEvents.on("word", w => {
   if (!reader.on || w.id !== reader.id || noWordMarks.has(w.id)) return;
@@ -1016,6 +1297,9 @@ OtoEvents.on("word", w => {
 });
 let pendingRead = "";
 function renderRead() {
+  const rate = SpeechPolish.clampRate(settings.rate);
+  settings.rate = rate;
+  const presets = SpeechPolish.QUICK_PRESETS;
   view().innerHTML = `
     <label class="field"><span>Paste or type text, or share text to OtoHearSay from another app</span>
       <textarea id="readIn" rows="5" placeholder="Text to read aloud"></textarea></label>
@@ -1028,14 +1312,25 @@ function renderRead() {
       <button class="pbtn" id="readCard" aria-label="Show in big letters">🪧</button>
     </div>
     <div class="speeds" role="group" aria-label="Reading speed">
-      <span class="small muted">Speed</span>
-      ${[0.8, 1, 1.2, 1.5, 2, 2.5].map(v => `<button class="chip speed" data-rate="${v}" aria-pressed="${Math.abs(settings.rate - v) < 0.05}">${v}×</button>`).join("")}
-      <input type="range" id="readRate" min="0.5" max="3" step="0.1" value="${settings.rate}" aria-label="Exact speed" style="width:110px">
-      <b id="rateNow" class="small">${(+settings.rate).toFixed(1)}×</b>
+      <div class="speed-fine">
+        <span class="small muted">Speed</span>
+        <button class="chip step" id="rateDown" aria-label="Decrease speed by 0.05×"${rate <= SpeechPolish.MIN_RATE + 0.001 ? " disabled" : ""}>−0.05</button>
+        <input type="range" id="readRate" min="${SpeechPolish.MIN_RATE}" max="${SpeechPolish.MAX_RATE}" step="${SpeechPolish.RATE_STEP}" value="${rate.toFixed(2)}" aria-label="Exact speed (0.75× to 3.00×)">
+        <button class="chip step" id="rateUp" aria-label="Increase speed by 0.05×"${rate >= SpeechPolish.MAX_RATE - 0.001 ? " disabled" : ""}>+0.05</button>
+        <b id="rateNow" class="small rate-val">${SpeechPolish.formatRate(rate)}</b>
+      </div>
+      <div class="speed-presets" role="group" aria-label="Quick speed presets">
+        ${presets.map(v => `<button class="chip speed" data-rate="${v}" aria-pressed="${Math.abs(rate - v) < 0.01}">${v.toFixed(1)}×</button>`).join("")}
+      </div>
+    </div>
+    <div class="voice-strip">
+      <span id="ttsBadge" class="voice-badge" role="status" aria-live="polite"></span>
+      <label class="crisp-toggle"><input type="checkbox" id="crispVoice" ${settings.crispVoice !== false ? "checked" : ""}> <span>Crisp high-speed voice <span class="muted small">(pitch &amp; formant preservation)</span></span></label>
     </div>
     <details class="box readopts">
       <summary>Reading options</summary>
-      <label class="row"><input type="checkbox" id="speedUp" ${settings.speedUp ? "checked" : ""} style="width:auto;min-height:auto"> Speed up gradually (a little faster every few sentences, up to 2×)</label>
+      <label class="row"><input type="checkbox" id="smartProsody" ${settings.smartProsody !== false ? "checked" : ""} style="width:auto;min-height:auto"> Smart punctuation &amp; pause cadence (smooths noisy runs like ..., ---, === and scales breaths at high speeds)</label>
+      <label class="row"><input type="checkbox" id="speedUp" ${settings.speedUp ? "checked" : ""} style="width:auto;min-height:auto"> Speed up gradually (+0.05× every few sentences, up to 2.50×)</label>
       <p class="small muted" style="margin:8px 0 4px">Skip while reading:</p>
       <label class="row"><input type="checkbox" id="skLinks" ${settings.skip?.links ? "checked" : ""} style="width:auto;min-height:auto"> Web links</label>
       <label class="row"><input type="checkbox" id="skNotes" ${settings.skip?.notes ? "checked" : ""} style="width:auto;min-height:auto"> Footnote marks like [1]</label>
@@ -1046,19 +1341,24 @@ function renderRead() {
       </div>
     </details>
     <p class="muted small">Tap any word below to start reading from there.</p>
-    <div class="box readtext" id="readOut" aria-live="off"></div>`;
+    <div class="box readtext" id="readOut" aria-live="off"></div>
+    <button class="btn primary recenter-pill" id="readRecenter" hidden>⌖ Re-center to current sentence</button>`;
+  Voice.refreshBadges();
   const input = $("#readIn");
   if (pendingRead) { reader.text = pendingRead; pendingRead = ""; }
   input.value = reader.text;
   drawReadOut();
   input.oninput = () => { if (reader.on) stopReading(); reader.text = input.value; drawReadOut(); };
   const setRate = v => {
-    settings.rate = Math.round(v * 10) / 10; saveSettings();
-    $("#readRate").value = settings.rate; $("#rateNow").textContent = settings.rate.toFixed(1) + "×";
-    document.querySelectorAll(".speed").forEach(b => b.setAttribute("aria-pressed", Math.abs(+b.dataset.rate - settings.rate) < 0.05));
+    settings.rate = SpeechPolish.clampRate(v); saveSettings();
+    syncReadSpeedUI();
   };
   $("#readRate").oninput = e => setRate(+e.target.value);
+  $("#rateDown").onclick = () => setRate(SpeechPolish.stepRate(settings.rate, -1));
+  $("#rateUp").onclick = () => setRate(SpeechPolish.stepRate(settings.rate, +1));
   document.querySelectorAll(".speed").forEach(b => { b.onclick = () => setRate(+b.dataset.rate); });
+  $("#crispVoice").onchange = e => { settings.crispVoice = e.target.checked; saveSettings(); };
+  $("#smartProsody").onchange = e => { settings.smartProsody = e.target.checked; saveSettings(); };
   $("#speedUp").onchange = e => { settings.speedUp = e.target.checked; saveSettings(); };
   const skip = (id, key) => { $(id).onchange = e => { settings.skip = { ...(settings.skip || {}), [key]: e.target.checked }; saveSettings(); }; };
   skip("#skLinks", "links"); skip("#skNotes", "notes"); skip("#skBrackets", "brackets");
@@ -1080,6 +1380,27 @@ function renderRead() {
     const w = e.target.closest("[data-o]"); if (!w) return;
     Voice.stop(); reader.on = false; startReading(+w.dataset.o);
   };
+  $("#readRecenter").onclick = () => scrollToActiveSentence(true);
+  const v = view();
+  const onReadScroll = () => {
+    if (!reader.on) return;
+    const now = Date.now();
+    if (now < reader.scrollState.programmaticUntilMs) {
+      reader.scrollState = { ...reader.scrollState, lastAutoScrollTop: v.scrollTop };
+      return;
+    }
+    const activeEl = $("#readOut .sent.active") || $("#readOut .w");
+    let visible = true;
+    if (activeEl) {
+      const vr = v.getBoundingClientRect();
+      const ar = activeEl.getBoundingClientRect();
+      visible = ar.bottom > vr.top + 24 && ar.top < vr.bottom - 24;
+    }
+    reader.scrollState = SpeechPolish.handleScrollEvent(reader.scrollState, reader.on, now, v.scrollTop, visible);
+    syncReadRecenterButton();
+  };
+  v.addEventListener("scroll", onReadScroll, { passive: true });
+  readScrollCleanup = () => v.removeEventListener("scroll", onReadScroll);
 }
 function openShared(text) { if (!text) return; if (reader.on) stopReading(); pendingRead = text; location.hash = "read"; if ((location.hash.slice(1) || "") === "read") renderRead(); }
 OtoEvents.on("sharedText", openShared);
@@ -1095,6 +1416,7 @@ function renderHistory(id) {
         <button class="btn" id="back">‹ All talks</button>
         <button class="btn iconbtn" id="fav" aria-pressed="${!!s.fav}" aria-label="${s.fav ? "Remove from favorites" : "Add to favorites"}">${s.fav ? "★" : "☆"}</button>
         <button class="btn" id="exp">Text</button>
+        <button class="btn" id="expVault" title="Send this transcript and bookmarks to Storykeep or another app">Share to Storykeep</button>
         <button class="btn c-pdf" id="expPdf">PDF</button>
         <button class="btn c-doc" id="expDoc">Word</button>
         <button class="btn" id="expT">Text with times</button>
@@ -1124,6 +1446,13 @@ function renderHistory(id) {
     $("#ttl").onchange = e => { s.title = e.target.value.trim(); save(); };
     $("#note").onchange = e => { s.note = e.target.value.trim(); save(); };
     $("#exp").onclick = () => exportText("OtoHearSay " + sessionTitle(s), sessionText(s));
+    $("#expVault").onclick = () => {
+      const title = "OtoHearSay " + sessionTitle(s);
+      const body = sessionText(s, true);
+      if (native && native.shareToStorykeep) { native.shareToStorykeep(title, body); return; }
+      if (navigator.share) { navigator.share({ title, text: body }).catch(() => exportText(title, body)); return; }
+      exportText(title, body);
+    };
     $("#expT").onclick = () => exportText("OtoHearSay " + sessionTitle(s), sessionText(s, true));
     const fname = ext => ("OtoHearSay " + sessionTitle(s)).replace(/[^\w\- ]+/g, "").trim().slice(0, 60) + ext;
     $("#expPdf").onclick = () => exportBytes(fname(".pdf"), "application/pdf", makePdf(sessionTitle(s), sessionText(s, true)));
@@ -1240,7 +1569,7 @@ function manualSections() {
       <li><b>Caption a recording:</b> "🎧 Caption a voice message, recording or video", or share one to OtoHearSay from another app.</li></ul>`],
     ["read", "Read aloud", `<ul><li>Paste or type text, or share text to OtoHearSay from another app${phone ? `, or tap <b>📷 Read a page with the camera</b> (a clear, flat photo with good light works best)` : ""}.</li>
       <li>Tap <b>Read aloud</b>. Tap any word to start there; ⏮ ⏭ go back or forward a sentence, ↻ repeats it.</li>
-      <li>Speed buttons 0.8× to 2.5×; <b>Reading options</b> has "speed up gradually", skipping links, footnote marks and brackets, the pause between sentences and a sleep timer.</li></ul>`],
+      <li>Speed controls from 0.75× to 3.00× in 0.05× steps, 1-tap presets (1.0×, 1.5×, 2.2×, 2.5×, 2.8×), <b>Crisp high-speed voice</b> (pitch &amp; formant preservation), live offline voice readiness badge, auto-scroll with manual-scroll pause &amp; <b>Re-center to current sentence</b>, and <b>Reading options</b> for smart punctuation pauses, speed up gradually, skipping links/footnotes/brackets, and sleep timer.</li></ul>`],
     ["remote", "Remote microphone", `<p>Put a second phone near the speaker (teacher, pastor, meeting). On that phone: More → Remote microphone → <b>Share captions</b>. On your phone, tablet or computer on the same Wi-Fi, open the address it shows and type the 4-digit code. Nothing goes over the internet.</p>`],
     ["look", "Look and comfort", `<p>More → Settings → <b>Look</b>: Dark blue, Light, Sunrise, Ocean, Violet night, System colors (your phone's own colors) and High contrast (yellow on black). Caption size, line spacing and voice speed are there too.</p>`],
     ["practice", "Listening practice", `<p>More → Listening practice: the phone says a word or sentence through its speaker, your headphones or any Bluetooth listening device you use. Pick what you heard. Words you miss come back more often.</p>`],
@@ -1275,7 +1604,9 @@ function renderMore(sub) {
       </div>
       <label class="field"><span>Caption size: <b id="capV">${settings.capSize}</b></span><input type="range" id="cap" min="18" max="72" step="2" value="${settings.capSize}" style="width:100%"></label>
       <label class="field"><span>Space between caption lines</span><select id="gap"><option value="1.15">Tight</option><option value="1.3">Normal</option><option value="1.6">Roomy</option></select></label>
-      <label class="field"><span>Speaking speed: <b id="rateV">${settings.rate}</b></span><input type="range" id="rate" min="0.5" max="2" step="0.1" value="${settings.rate}" style="width:100%"></label>
+      <label class="field"><span>Speaking speed: <b id="rateV">${SpeechPolish.formatRate(settings.rate)}</b></span><div class="row" style="flex-wrap:nowrap"><button class="chip step" id="sRateDown" type="button" aria-label="Decrease speed by 0.05×">−0.05</button><input type="range" id="rate" min="${SpeechPolish.MIN_RATE}" max="${SpeechPolish.MAX_RATE}" step="${SpeechPolish.RATE_STEP}" value="${SpeechPolish.clampRate(settings.rate).toFixed(2)}" style="flex:1"><button class="chip step" id="sRateUp" type="button" aria-label="Increase speed by 0.05×">+0.05</button></div></label>
+      <label class="row" style="margin-bottom:12px"><input type="checkbox" id="crispVoiceSet" ${settings.crispVoice !== false ? "checked" : ""} style="width:auto;min-height:auto"> Crisp high-speed voice (pitch &amp; formant preservation so 2.2×–3.0× listening stays natural)</label>
+      <label class="row" style="margin-bottom:12px"><input type="checkbox" id="smartProsodySet" ${settings.smartProsody !== false ? "checked" : ""} style="width:auto;min-height:auto"> Smart punctuation &amp; pause cadence (smooths noisy runs like ..., ---, === and scales breaths at high speeds)</label>
       <label class="row" style="margin-bottom:12px"><input type="checkbox" id="keepSound" ${settings.keepSound ? "checked" : ""} style="width:auto;min-height:auto"> Keep the sound of talks, so you can play them back in Saved talks with the words lighting up (stays on this device; about 2 MB a minute${native && native.talkAudioMB ? `; now ${native.talkAudioMB().toFixed(0)} MB` : ""}). Works with the private engine.</label>
       ${native ? `<label class="row" style="margin-bottom:12px"><input type="checkbox" id="notifyCap" ${settings.notifyCaptions !== false ? "checked" : ""} style="width:auto;min-height:auto"> Show the latest caption in the notification, so it can be read on the lock screen (when you allow it) and on a watch paired with this phone</label>` : ""}
       <label class="row" style="margin-bottom:12px"><input type="checkbox" id="voiceFixOn" ${settings.voiceFix ? "checked" : ""} style="width:auto;min-height:auto"> Fix by voice: say "replace <i>wrong word</i> with <i>right word</i>" to fix the last line</label>
@@ -1298,7 +1629,7 @@ function renderMore(sub) {
         <ul class="list" id="pronList"></ul>
         <div class="row" style="margin-top:8px"><input type="text" id="pFrom" placeholder="Written as" style="flex:1;min-width:120px"><input type="text" id="pTo" placeholder="Say it like" style="flex:1;min-width:120px"><button class="btn" id="pAdd">Add</button><button class="btn" id="pTest">Hear it</button></div>
       </div>
-      <button class="btn" id="test">Test the voice</button>`;
+      <div class="row"><button class="btn" id="test">Test the voice</button><span id="ttsBadgeSettings" class="voice-badge" role="status" aria-live="polite"></span></div>`;
     wireBack();
     $("#theme").value = settings.theme;
     $("#lang").value = LANGS.some(l => l[0] === settings.lang) ? settings.lang : "en-US";
@@ -1310,8 +1641,19 @@ function renderMore(sub) {
     };
     own("wallSw", "wallAny", "wall"); own("accSw", "accAny", "accentColor");
     $("#cap").oninput = e => { settings.capSize = +e.target.value; $("#capV").textContent = settings.capSize; saveSettings(); };
-    $("#rate").oninput = e => { settings.rate = +e.target.value; $("#rateV").textContent = settings.rate; saveSettings(); };
-    $("#lang").onchange = e => { settings.lang = e.target.value; saveSettings(); };
+    const setSettingsRate = v => {
+      settings.rate = SpeechPolish.clampRate(v);
+      $("#rate").value = settings.rate.toFixed(2);
+      $("#rateV").textContent = SpeechPolish.formatRate(settings.rate);
+      saveSettings();
+    };
+    $("#rate").oninput = e => setSettingsRate(+e.target.value);
+    $("#sRateDown").onclick = () => setSettingsRate(SpeechPolish.stepRate(settings.rate, -1));
+    $("#sRateUp").onclick = () => setSettingsRate(SpeechPolish.stepRate(settings.rate, +1));
+    $("#crispVoiceSet").onchange = e => { settings.crispVoice = e.target.checked; saveSettings(); };
+    $("#smartProsodySet").onchange = e => { settings.smartProsody = e.target.checked; saveSettings(); };
+    $("#lang").onchange = e => { settings.lang = e.target.value; saveSettings(); Voice.refreshBadges(); };
+    Voice.refreshBadges();
     $("#words").onchange = e => { settings.words = e.target.value; saveSettings(); toast("Saved. The list is used from the next sentence."); };
     $("#engineSel").value = settings.engine || "private";
     if (!$("#engineSel").value) $("#engineSel").value = "private";
