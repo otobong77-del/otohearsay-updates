@@ -1,7 +1,7 @@
 "use strict";
 // OtoHearSay: one page for phone, tablet (inside the Android app), web and desktop.
 // On Android the page talks to Kotlin through window.OtoNative; in a browser it uses the browser's own speech features.
-const APP_VERSION = "1.5.3";
+const APP_VERSION = "1.5.4";
 
 // ---------- SpeechPolish (pure; also tested in Node by tools/speech-polish-test.js) ----------
 const SpeechPolish = (() => {
@@ -286,6 +286,37 @@ const OtoEvents = {
   emit(name, payload) { [...(this.handlers[name] || [])].forEach(fn => { try { fn(payload); } catch (e) { console.error(e); } }); },
 };
 window.OtoEvents = OtoEvents;
+
+// ---------- "Get the latest version" (owner, 11 Dec 2026: a visible update button in Settings on every version) ----------
+// Store copies are updated by their store (the app never installs an update itself there): Google Play's own update
+// screen, the Microsoft Store or the Mac App Store. The personal phone app checks the owner's update feed. The web
+// version asks the website for version.json and reloads into a newer release.
+const Updates = {
+  newer(a, b) {
+    const p = v => String(v || "").split(".").map(n => parseInt(n, 10) || 0);
+    const x = p(a), y = p(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
+    return false;
+  },
+  html() { return `<p><button class="btn" id="getLatest">⟳ Get the latest version</button> <span class="muted small">Version ${APP_VERSION}</span></p>`; },
+  wire() { const b = document.getElementById("getLatest"); if (b) b.onclick = () => Updates.run(); },
+  async run() {
+    if (window.otoDesktop && window.otoDesktop.storeEdition) { toast(`Opening the ${window.otoDesktop.mac ? "Mac App Store" : "Microsoft Store"}, which keeps OtoHearSay up to date...`); window.otoDesktop.openStore(); return; }
+    if (native && native.playUpdate) { toast("Asking Google Play for a newer version..."); native.playUpdate(); return; }
+    if (native && native.checkUpdate) { toast("Checking for updates..."); native.checkUpdate(true); return; }
+    toast("Checking for a newer version...");
+    try {
+      const res = await fetch(`version.json?t=${Date.now()}`, { cache: "no-store" }); // the query skips the offline copy
+      const v = (await res.json()).version;
+      if (!Updates.newer(v, APP_VERSION)) { toast(`You have the newest version (${APP_VERSION}).`); return; }
+      toast(`Updating to OtoHearSay ${v}...`);
+      const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : null;
+      if (reg) await reg.update().catch(() => { });
+      if ("caches" in window) for (const k of await caches.keys()) await caches.delete(k);
+      location.reload();
+    } catch { toast("Could not reach the website. Check your connection and try again."); }
+  },
+};
 const native = window.OtoNative || null;
 
 // ---------- speaking ----------
@@ -1582,7 +1613,8 @@ function manualSections() {
     ["backup", "Backup and a new phone", `<ol><li>More → Backup and restore → <b>Back up</b>, and save the file to your Google Drive or OneDrive.</li>
       <li>On a new phone or computer, install OtoHearSay${upd ? " (from the same place you got it; your Drive keeps a copy of the app file)" : " from the store"}.</li>
       <li>On the first start, tap <b>Sync with Google Drive</b> (if you use sync, everything comes back by itself) or <b>Restore from a backup</b> and pick the file. Talks, phrases, info card and settings come back. Kept sound is not in backups (too big).</li></ol>`],
-    ...(upd ? [["updates", "Updates", `<p>This copy updates itself: every few hours (or More → About → <b>Check for updates</b>) it looks for a new version, checks that it really is OtoHearSay signed with the same key, and installs it. The first time, Android asks you to allow OtoHearSay to install apps; tap <b>Allow</b>. It never installs while you are listening.</p>`]] : []),
+    ...(upd ? [["updates", "Updates", `<p>This copy updates itself: every few hours (or More → Settings → <b>Get the latest version</b>) it looks for a new version, checks that it really is OtoHearSay signed with the same key, and installs it. The first time, Android asks you to allow OtoHearSay to install apps; tap <b>Allow</b>. It never installs while you are listening.</p>`]] : []),
+    ...(!upd ? [["updates", "Updates", `<p>More → Settings → <b>Get the latest version</b> (also in About). ${window.otoDesktop && window.otoDesktop.storeEdition ? `It opens the ${window.otoDesktop.mac ? "Mac App Store" : "Microsoft Store"}, which installs new versions.` : "The web and computer version checks the website and reloads into a newer release."} Your talks, phrases and settings stay on the device.</p>`]] : []),
     ["privacy", "Privacy", `<p>With the private engine, what people say never leaves the device. Talks, phrases, your card and settings are stored only on this device, in backups you choose and, if you turn on Sync across devices, in your own Google Drive. The only times sound leaves the device are when you choose an online speech engine.</p>`],
   ];
 }
@@ -1593,6 +1625,7 @@ function renderMore(sub) {
   const wireBack = () => { $("#back").onclick = () => { location.hash = "more"; }; };
   if (sub === "settings") {
     view().innerHTML = back + `
+      ${Updates.html()}
       <label class="field"><span>Look</span><select id="theme">${THEMES.map(([v, n]) => `<option value="${v}">${n}</option>`).join("")}</select></label>
       <div class="box" id="ownColors">
         <h2>Your own colors</h2>
@@ -1630,7 +1663,7 @@ function renderMore(sub) {
         <div class="row" style="margin-top:8px"><input type="text" id="pFrom" placeholder="Written as" style="flex:1;min-width:120px"><input type="text" id="pTo" placeholder="Say it like" style="flex:1;min-width:120px"><button class="btn" id="pAdd">Add</button><button class="btn" id="pTest">Hear it</button></div>
       </div>
       <div class="row"><button class="btn" id="test">Test the voice</button><span id="ttsBadgeSettings" class="voice-badge" role="status" aria-live="polite"></span></div>`;
-    wireBack();
+    wireBack(); Updates.wire();
     $("#theme").value = settings.theme;
     $("#lang").value = LANGS.some(l => l[0] === settings.lang) ? settings.lang : "en-US";
     $("#theme").onchange = e => { settings.theme = e.target.value; saveSettings(); };
@@ -1842,7 +1875,7 @@ function renderMore(sub) {
         <p class="small">Works without internet: <b>${native ? (Listener.name().includes("private") ? "Yes" : "Depends on your phone's speech service") : Listener.useEngine() ? "Yes, after the one-time download" : "No"}</b></p>
         <p class="small">Size: <b>about 80 MB</b> (English speech model 72 MB, punctuation model 7.5 MB)</p>
       </div>
-      ${native && native.checkUpdate ? `<p><button class="btn" id="chkUpd">Check for updates</button></p>` : ""}
+      ${Updates.html()}
       <h2>Credits</h2>
       <ul class="list">
         <li><span class="grow"><b>sherpa-onnx</b> speech engine by the k2-fsa project, built without its text-to-speech part. Apache License 2.0.</span></li>
@@ -1856,7 +1889,7 @@ function renderMore(sub) {
       </ul>
       <p class="muted small" style="margin-top:12px">© 2026 Michael's Crossing LLC.</p>`;
     wireBack();
-    if ($("#chkUpd")) $("#chkUpd").onclick = () => { toast("Checking for updates..."); native.checkUpdate(true); };
+    Updates.wire();
     return;
   }
   view().innerHTML = `
